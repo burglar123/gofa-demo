@@ -165,3 +165,6 @@ cache_data
 saved_exp
 jobs
 TAGLAS
+# A2 generated artifacts are never source deliverables.
+/a2_artifacts/
+/.venv-a2/

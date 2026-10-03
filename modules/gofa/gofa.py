@@ -50,6 +50,11 @@ from modules.gofa.int_gemm_quant import (
 )
 from modules.gofa.query_trace import GOFAQueryTraceExporter
 from modules.gofa.per_query_latency import GOFAPerQueryLatencyExporter
+from modules.gofa.generation_eval import (
+    summarize_generation_ids,
+    suffix_logit_positions,
+    validate_generation_options,
+)
 
 ###################################################################
 #                 Configurations                                  #
@@ -138,6 +143,7 @@ class ModelArguments:
     encoder_cache_verify_log_interval: int = field(default=1)
     encoder_cache_verify_quantile_sample_size: int = field(default=1_000_000)
     profile_stage_times: bool = field(default=False, metadata={"help": "Synchronize and profile encoder/decoder stages"})
+    a2_event_timing: bool = field(default=False, metadata={"help": "Defer CUDA synchronization to A2 request boundaries; legacy wall counters then measure submission only"})
     profile_stage_log_interval: int = field(default=50, metadata={"help": "Log stage timing every N decoder calls"})
     profile_memory_kv_transformer_breakdown: bool = field(
         default=False,
@@ -304,6 +310,9 @@ class GOFAMistral(torch.nn.Module):
         self.mem_size = model_args.mem_size
         self.model = model
         self.profile_stage_times = bool(model_args.profile_stage_times)
+        self.a2_event_timing = bool(model_args.a2_event_timing)
+        if self.a2_event_timing and self.profile_stage_times:
+            raise ValueError("a2_event_timing cannot be combined with synchronizing profile_stage_times")
         self.profile_stage_log_interval = model_args.profile_stage_log_interval
         self.profile_memory_kv_transformer_breakdown = bool(model_args.profile_memory_kv_transformer_breakdown)
         self.stage_profile_reports = 0
@@ -3268,6 +3277,8 @@ class GOFAMistral(torch.nn.Module):
         os.replace(tmp_path, cache_path)
 
     def _sync_encoder_cache_timer(self, device):
+        if self.a2_event_timing:
+            return
         if device is not None and device.type == "cuda":
             torch.cuda.synchronize(device)
 
@@ -4717,10 +4728,37 @@ class GOFAMistral(torch.nn.Module):
                 latency_exporter.abort_query()
             raise
 
-    def generate(self, g, max_length=128):
+    def _encode_generation_graph(self, g, timing=None):
+        """Keep graph inputs, output nodes and completion prompts identical to GOFA."""
+        if timing is not None:
+            timing.mark("encode_start")
+        g.num_node_feat = g.x.shape[0]
+        if hasattr(g, "edge_attr") and g.edge_attr is not None:
+            text_inputs = np.concatenate([g.x, g.edge_attr], axis=0)
+        else:
+            text_inputs = g.x
+        llm_output = self.encode(text_inputs.tolist(), graph=g, partial_grad=True)
+        emb = llm_output[:g.node_map.size(-1)]
+        prompt_texts = g.question[g.question_map.cpu().numpy()].tolist()
+        prompt_input_texts = [
+            "" if (p.startswith("Please complete the sentence of the node") or p == "") else p
+            for p in prompt_texts
+        ]
+        emb = emb[g.question_index]
+        if timing is not None:
+            timing.mark("encode_end")
+        return emb, prompt_input_texts
+
+    def generate(self, g, max_length=128, *, return_details=False, force_length=False, timing=None):
         """
-        Autoregressively generate tokens.
+        Autoregressively generate NEW tokens using the existing GOFA decoder.
+
+        A2 options are opt-in: natural generation allows EOS at the first step;
+        force_length masks EOS for exactly max_length greedy autoregressive steps.
+        A timing collector records events through mark(name), without synchronizing
+        individual stages. Existing callers still receive the legacy text list.
         """
+        validate_generation_options(max_length, force_length)
         latency_exporter = self.gofa_per_query_latency_exporter
         latency_active = False
         if latency_exporter is not None:
@@ -4729,21 +4767,11 @@ class GOFAMistral(torch.nn.Module):
                 self.model.memory_token_embed.weight.device,
             )
         try:
-            g.num_node_feat = g.x.shape[0]
-            if hasattr(g, "edge_attr") and g.edge_attr is not None:
-                text_inputs = np.concatenate([g.x, g.edge_attr], axis=0)
-            else:
-                text_inputs = g.x
-            text_inputs = text_inputs.tolist()
-            llm_output = self.encode(text_inputs, graph=g, partial_grad=True)
-            emb = llm_output[:g.node_map.size(-1)]
-            prompt_texts = g.question[g.question_map.cpu().numpy()].tolist()
-            prompt_input_texts = [
-                "" if (p.startswith("Please complete the sentence of the node") or p == "") else p
-                for p in prompt_texts
-            ]
-            emb = emb[g.question_index]
-            generated_text = self.infer(emb, prompt=prompt_input_texts, max_length=max_length)
+            emb, prompt_input_texts = self._encode_generation_graph(g, timing=timing)
+            generated_text = self.infer(
+                emb, prompt=prompt_input_texts, max_length=max_length,
+                return_details=return_details, force_length=force_length, timing=timing,
+            )
             if latency_active:
                 latency_exporter.finish_query()
             return generated_text
@@ -4907,14 +4935,8 @@ class GOFAMistral(torch.nn.Module):
 
         return output_emb, answer_prompt, target_mask
 
-    def infer(self, mem_embs, graph=None, prompt=None, max_length=128):
-        cur_device = self.model.memory_token_embed.weight.device
-        per_query_decoder_start = (
-            self.gofa_per_query_latency_exporter.stage_start(cur_device)
-            if self.gofa_per_query_latency_exporter is not None
-            else None
-        )
-
+    def _prepare_inference_inputs(self, mem_embs, prompt=None):
+        """The original GOFA memory/FT-token instruction layout, shared with PPL."""
         if prompt is None:
             prompt = [""] * len(mem_embs)
         prompt_input = self.model.tokenizer(prompt, add_special_tokens=False, padding=False)["input_ids"]
@@ -4944,6 +4966,78 @@ class GOFAMistral(torch.nn.Module):
         prompt_answer_ids = prompt_ids.to(device=mem_embs.device, dtype=torch.long)
         prompt_answer_embs = self.model.tokens_to_embeddings(prompt_answer_ids)
         prompt_answer_embs[mem_mask] = mem_embs.view(-1, mem_embs.size()[-1])
+        return prompt_answer_embs, att_mask
+
+    def _select_decoder_adapter(self):
+        if self.dec_lora:
+            self.model.icae.set_adapter("default")
+            self.model.icae.enable_adapter_layers()
+        else:
+            self.model.icae.disable_adapter_layers()
+
+    @torch.no_grad()
+    def score_reference(self, g, reference_texts=None):
+        """Score only reference suffix IDs, separately from autoregressive timing.
+
+        Encoder inputs come exclusively from g.x/g.edge_attr, never references.
+        Unlike the training decode() API this does not append EOS or truncate the
+        suffix. It uses precisely the context built by infer(), then teacher
+        forces suffix IDs. No padding, prefix, or memory position contributes to
+        NLL. Aggregate PPL is exp(sum(nll) / sum(token_count)).
+        """
+        if self.training:
+            raise RuntimeError("score_reference requires model.eval()")
+        emb, prompts = self._encode_generation_graph(g)
+        if reference_texts is None:
+            reference_texts = g.answer[g.answer_map.cpu().numpy()].tolist()
+        if len(reference_texts) != len(emb):
+            raise ValueError("There must be one reference for each output node")
+        reference_ids = self.model.tokenizer(
+            list(reference_texts), add_special_tokens=False, padding=False, truncation=False,
+        )["input_ids"]
+        rows = []
+        self._select_decoder_adapter()
+        for index, ids in enumerate(reference_ids):
+            if not ids:
+                rows.append({"nll": 0.0, "token_count": 0, "reference_token_ids": []})
+                continue
+            context, attention_mask = self._prepare_inference_inputs(
+                emb[index:index + 1], prompt=[prompts[index]],
+            )
+            targets = torch.tensor(ids, dtype=torch.long, device=emb.device)
+            suffix_emb = self.model.tokens_to_embeddings(targets.unsqueeze(0))
+            decoder_input = torch.cat([context, suffix_emb], dim=1)
+            full_attention = torch.cat([
+                attention_mask,
+                torch.ones((1, len(ids)), dtype=attention_mask.dtype, device=emb.device),
+            ], dim=1)
+            logits = self.model.icae(
+                inputs_embeds=decoder_input, attention_mask=full_attention, use_cache=False,
+            ).logits
+            positions = suffix_logit_positions(context.size(1), len(ids))
+            suffix_logits = logits[0, positions.start:positions.stop, :self.model.vocab_size - 1]
+            nll = torch.nn.functional.cross_entropy(suffix_logits.float(), targets, reduction="sum")
+            rows.append({"nll": float(nll.item()), "token_count": len(ids), "reference_token_ids": ids})
+        return {
+            "total_nll": sum(row["nll"] for row in rows),
+            "token_count": sum(row["token_count"] for row in rows),
+            "per_sample": rows,
+            "includes_eos": False,
+            "target_definition": "reference_suffix_only_no_eos_no_padding_no_memory_no_prefix",
+        }
+
+    def infer(self, mem_embs, graph=None, prompt=None, max_length=128, *,
+              return_details=False, force_length=False, timing=None):
+        validate_generation_options(max_length, force_length)
+        cur_device = self.model.memory_token_embed.weight.device
+        per_query_decoder_start = (
+            self.gofa_per_query_latency_exporter.stage_start(cur_device)
+            if self.gofa_per_query_latency_exporter is not None
+            else None
+        )
+        if timing is not None:
+            timing.mark("decoder_start")
+        prompt_answer_embs, att_mask = self._prepare_inference_inputs(mem_embs, prompt=prompt)
 
         decode_embed = prompt_answer_embs
         output = decode_embed.clone()
@@ -4952,13 +5046,12 @@ class GOFAMistral(torch.nn.Module):
         eos_reached = torch.zeros(len(output), dtype=torch.bool).to(output.device)
 
         past_key_values = None
-        if self.dec_lora:
-            self.model.icae.set_adapter("default")
-            self.model.icae.enable_adapter_layers()
-        else:
-            self.model.icae.disable_adapter_layers()
+        self._select_decoder_adapter()
         decoder_start = self._stage_timer_start(mem_embs.device)
         for i in range(max_length):
+            stage = "decoder_prefill" if i == 0 else "decoder_token_{}".format(i)
+            if timing is not None:
+                timing.mark(stage + "_start")
             out = self.model.icae(inputs_embeds=output, attention_mask=att_mask, past_key_values=past_key_values,
                                  use_cache=True)
 
@@ -4966,7 +5059,14 @@ class GOFAMistral(torch.nn.Module):
 
             past_key_values = out.past_key_values
 
+            if force_length:
+                logits = logits.clone()
+                logits[:, self.model.tokenizer.eos_token_id] = -torch.inf
             next_token_id = torch.argmax(logits, dim=-1, keepdim=True)
+            if timing is not None:
+                timing.mark(stage + "_end")
+                if i == 0:
+                    timing.mark("first_token_ready")
 
             eos_reached = torch.logical_or(eos_reached, (next_token_id == self.model.tokenizer.eos_token_id).view(-1))
 
@@ -4980,15 +5080,38 @@ class GOFAMistral(torch.nn.Module):
             att_mask = torch.cat(
                 [att_mask, torch.ones((len(att_mask), 1), dtype=att_mask.dtype, device=att_mask.device)], dim=-1)
 
-            if torch.all(eos_reached):
+            if not force_length and torch.all(eos_reached):
                 break
         self._stage_timer_add_decoder(decoder_start, mem_embs.device)
         self._maybe_log_stage_profile()
 
         generate_text = torch.cat(generate_text, dim=-1)
-        generate_text[generate_text >= 32000] = 1
+        if timing is not None:
+            timing.mark("decoder_end")
 
+        # Preserve exact output IDs before the legacy text-display replacement.
+        details = None
+        if return_details:
+            rows = [summarize_generation_ids(
+                ids, self.model.tokenizer.eos_token_id, max_length, force_length,
+            ) for ids in generate_text.detach().cpu().tolist()]
+            details = {
+                "texts": self.model.tokenizer.batch_decode(
+                    [row["token_ids"] for row in rows], skip_special_tokens=True,
+                ),
+                "token_ids": [row["token_ids"] for row in rows],
+                "generated_tokens": [row["generated_tokens"] for row in rows],
+                "content_tokens": [row["content_tokens"] for row in rows],
+                "stop_reasons": [row["stop_reason"] for row in rows],
+                "truncated": [row["truncated"] for row in rows],
+                "generated_tokens_include_eos": True,
+                "generation_mode": "controlled_length" if force_length else "natural",
+            }
+        else:
+            generate_text[generate_text >= 32000] = 1
         generated_text = self.model.tokenizer.batch_decode(generate_text)
+        if details is not None:
+            details["raw_texts"] = generated_text
 
         if self.gofa_per_query_latency_exporter is not None:
             self.gofa_per_query_latency_exporter.stage_end(
@@ -4997,4 +5120,4 @@ class GOFAMistral(torch.nn.Module):
                 cur_device,
             )
 
-        return generated_text
+        return details if return_details else generated_text

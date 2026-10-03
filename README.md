@@ -116,3 +116,7 @@ GOFA generates interesting behavior on questions it has never seen, as shown bel
 }
 ```
 
+
+## GLIM rebuttal A2 generation experiments
+
+The isolated A2 entry point uses frozen official SceneGraphs QA and Cora/WikiCS text completion requests. See [H100 setup and ordered run commands](docs/a2_h100.md) and [simulator result protocol](docs/a2_simulator_protocol.md). It supports natural generation, suffix-only PPL, controlled output-length sweeps, explicit cache preparation, GPU timing and provenance-checked simulator imports. No H100 results are included.

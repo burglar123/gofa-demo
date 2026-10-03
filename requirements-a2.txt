@@ -1,0 +1,22 @@
+# Install the CUDA PyTorch + PyG extension wheels first (docs/a2_h100.md).
+# Matches the custom GOFA modeling API, not arbitrary latest Transformers.
+transformers==4.48.3
+peft==0.7.1
+accelerate==0.25.0
+numpy==1.26.4
+sentencepiece==0.2.0
+safetensors==0.4.5
+huggingface-hub==0.28.1
+torch-geometric==2.6.1
+torchmetrics==1.3.2
+pandas==2.2.3
+scipy==1.13.1
+ogb==1.3.6
+gdown==5.2.0
+rouge-score==0.1.2
+matplotlib==3.9.2
+pytest==8.3.4
+# TAGLAS imports its full dataset registry, including chemistry/text datasets.
+datasets==2.21.0
+pyarrow==17.0.0
+rdkit==2024.9.6

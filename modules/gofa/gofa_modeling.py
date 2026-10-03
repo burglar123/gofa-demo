@@ -1124,6 +1124,11 @@ class GOFAMistralModel(MistralModel):
         partial_grad: Optional[bool] = None,
         **flash_attn_kwargs: Unpack[FlashAttentionKwargs],
     ):
+        # Online prompt/completion targets bypass persistent caches. Building
+        # their graph-independent suffix text KV is part of semantic extraction,
+        # alongside forward_llm_prefix. Reuse the existing event category and
+        # defer synchronization to the enclosing request boundary.
+        extraction_event = self._per_query_detail_event_start("prefix_transformer", boundary_hidden_states)
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         memory_state = boundary_hidden_states[text_len:text_len + self.gofa_config.mem_token]
         if text_len == 0:
@@ -1146,11 +1151,13 @@ class GOFAMistralModel(MistralModel):
                         ),
                     }
                 )
-            return {
+            result = {
                 "text_len": text_len,
                 "memory_state": memory_state.detach().cpu(),
                 "text_kv": text_kv,
             }
+            self._per_query_detail_event_end(extraction_event, boundary_hidden_states)
+            return result
         text_hidden_states = boundary_hidden_states[:text_len].unsqueeze(0).contiguous()
         text_kv = []
 
@@ -1201,11 +1208,13 @@ class GOFAMistralModel(MistralModel):
             )
             text_hidden_states = layer_outputs[0]
 
-        return {
+        result = {
             "text_len": text_len,
             "memory_state": memory_state.detach().cpu(),
             "text_kv": text_kv,
         }
+        self._per_query_detail_event_end(extraction_event, boundary_hidden_states)
+        return result
 
     def forward_memory_with_text_kv(
         self,

@@ -1,0 +1,23 @@
+{
+  "task": "wikics",
+  "data_root": "${A2_ROOT}/data",
+  "model_dir": "${A2_ROOT}/models/Mistral-7B-Instruct-v0.2",
+  "checkpoint_dir": "${A2_ROOT}/models",
+  "checkpoint": "${A2_ROOT}/models/instruct_2_ckpt.pth",
+  "samples": "${A2_ROOT}/frozen/wikics.jsonl",
+  "cache_dir": "${A2_ROOT}/cache",
+  "output_dir": "${A2_ROOT}/results/wikics",
+  "seed": 42,
+  "split": "test",
+  "batch": 1,
+  "hop": 3,
+  "max_nodes_per_hop": 10,
+  "left_keep_length": 64,
+  "mem_size": 128,
+  "num_layers": 6,
+  "encoder_max_length": 512,
+  "max_new_tokens": 256,
+  "dec_lora": true,
+  "attn_implementation": "eager",
+  "kv_policy": "target_1hop"
+}
